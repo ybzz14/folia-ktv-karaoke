@@ -1,0 +1,17 @@
+{
+  "folium": 2,
+  "id": "ktv-karaoke",
+  "name": "KTV 评分",
+  "version": "1.2.0",
+  "author": "KTV Karaoke Mod",
+  "description": "把正在播放的歌曲变成 KTV 练歌房：底部控制条新增 KTV 一键入口，霓虹舞台、逐字金色歌词、音高轨迹和麦克风演唱评分。开麦后按音准稳定度、歌词节拍与人声气息实时打分，唱完自动结算 S/SS/SSS 等级并记录本曲最高分。支持耳机耳返，纯本地运行，不录音、不上传。",
+  "client": "client.mjs",
+  "preview": "preview.png",
+  "contexts": ["main"],
+  "folia": ">=0.8.0",
+  "permissions": [
+    "filesystem.data",
+    "playback.control",
+    "visualizer.mode"
+  ]
+}
