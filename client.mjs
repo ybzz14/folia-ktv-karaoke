@@ -5,12 +5,15 @@
 import {
     KaraokeScoreEngine,
     PitchDetector,
+    ReferencePitchTracker,
     clamp,
+    estimatePitchFromSpectrum,
     findLineIndex,
     gradeFor,
     hzToMidi,
     midiToHz,
     normalizeLyricLines,
+    noteNameFromMidi,
     round1,
 } from './scoring.mjs';
 
@@ -69,6 +72,11 @@ const STYLE = `
 .ktv-toast{position:absolute;top:62px;left:50%;transform:translateX(-50%);z-index:24;max-width:min(450px,calc(100% - 28px));padding:10px 15px;border-radius:12px;border:1px solid rgba(255,255,255,.17);background:rgba(15,22,46,.95);color:#eaf0ff;font:12px/1.65 ${FONT};text-align:center;box-shadow:0 12px 38px rgba(0,0,0,.4);pointer-events:none;backdrop-filter:blur(12px)}
 .ktv-toast[data-type="success"]{border-color:rgba(103,245,232,.45);background:rgba(8,48,49,.94)}
 .ktv-toast[data-type="error"]{border-color:rgba(255,125,146,.55);background:rgba(65,17,37,.95)}
+.ktv-line-score{position:absolute;z-index:9;display:flex;align-items:baseline;gap:8px;padding:8px 13px;border:1px solid rgba(255,213,120,.52);border-radius:14px;background:linear-gradient(135deg,rgba(27,24,51,.94),rgba(9,17,38,.94));box-shadow:0 14px 36px rgba(0,0,0,.42),0 0 24px rgba(255,192,87,.1);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);pointer-events:none;white-space:nowrap;transition:opacity .35s ease,transform .35s ease;will-change:opacity,transform}
+.ktv-line-score[hidden]{display:none!important}
+.ktv-line-score-kicker{font:600 11px/1 ${FONT};color:rgba(255,225,169,.82);letter-spacing:.08em}
+.ktv-line-score strong{font:700 28px/1 ${NUM_FONT};letter-spacing:-.02em;color:#ffe29a;text-shadow:0 0 18px rgba(255,177,84,.3)}
+.ktv-line-score-grade{display:inline-flex;align-items:center;justify-content:center;min-width:34px;height:24px;padding:0 7px;border-radius:8px;border:1px solid rgba(255,213,120,.4);color:#ffe8b3;font:700 14px/1 ${NUM_FONT}}
 .ktv-result{position:absolute;inset:0;z-index:30;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(2,4,15,.66);backdrop-filter:blur(7px);-webkit-backdrop-filter:blur(7px);pointer-events:auto}
 .ktv-result-card{width:min(474px,100%);max-height:100%;overflow:auto;padding:25px 27px 21px;border:1px solid rgba(255,211,110,.4);border-radius:23px;background:linear-gradient(155deg,rgba(25,29,61,.985),rgba(9,15,38,.985));box-shadow:0 34px 110px rgba(0,0,0,.75),0 0 70px rgba(255,183,80,.12);text-align:center}
 .ktv-result-kicker{color:rgba(255,226,164,.82);font-size:12px;font-weight:600;letter-spacing:.22em}
@@ -99,6 +107,11 @@ const MARKUP = `
   <button type="button" class="ktv-pill ktv-mic" data-ktv="mic" data-state="idle" aria-pressed="false" aria-label="开启麦克风演唱评分" title="开启麦克风演唱评分"><span class="ktv-dot" aria-hidden="true"></span><span data-ktv="mic-label">开启麦克风</span></button>
   <button type="button" class="ktv-pill ktv-gear" data-ktv="settings" aria-label="K歌设置" aria-expanded="false" title="K歌设置">⚙</button>
 </div>
+<div class="ktv-line-score" data-ktv="line-score" role="status" hidden>
+  <span class="ktv-line-score-kicker">本句得分</span>
+  <strong data-ktv="line-score-value">--</strong>
+  <span class="ktv-line-score-grade" data-ktv="line-score-grade">--</span>
+</div>
 <div class="ktv-toast" data-ktv="toast" role="status" hidden></div>
 <aside class="ktv-panel" data-ktv="panel" aria-label="K歌设置" hidden>
   <div class="ktv-panel-head"><strong>K 歌设置</strong><button type="button" class="ktv-iconbtn" data-ktv="panel-close" aria-label="关闭设置">×</button></div>
@@ -109,7 +122,7 @@ const MARKUP = `
   <label class="ktv-check"><input type="checkbox" data-ktv="monitor"><span>耳机耳返</span></label>
   <p class="ktv-hint">开启后把麦克风声音实时送到当前默认输出设备。请佩戴耳机，外放可能产生啸叫。</p>
   <button type="button" class="ktv-secondary" data-ktv="restart">重新评分</button>
-  <p class="ktv-note">评分依据：麦克风音高稳定度 45%、歌词节拍覆盖 35%、人声气息 20%。未使用逐音旋律对分，也不是专业声乐评测。</p>
+  <p class="ktv-note">评分依据：音准 45%（麦克风稳定度 + 原曲音高参考）、歌词节拍覆盖 35%、人声气息 20%。原曲音高由播放频谱实时估计，仅作参考，也不是专业声乐评测。</p>
 </aside>
 <div class="ktv-result" data-ktv="result" hidden>
   <div class="ktv-result-card" role="dialog" aria-modal="false" aria-label="演唱评分结果">
@@ -296,6 +309,9 @@ export function mountKaraoke(folium, container, ctx) {
     const panel = pick('panel');
     const toast = pick('toast');
     const resultEl = pick('result');
+    const lineScoreEl = pick('line-score');
+    const lineScoreValueEl = pick('line-score-value');
+    const lineScoreGradeEl = pick('line-score-grade');
     const liveEl = pick('live');
     const fatalEl = pick('fatal');
     const sensInput = pick('sensitivity');
@@ -341,7 +357,14 @@ export function mountKaraoke(folium, container, ctx) {
     let noisePhase = 0;
 
     const pitchLane = [];
+    const referenceLane = [];
     const bursts = [];
+    const referenceTracker = new ReferencePitchTracker({ minConfidence: 0.28, jumpSemitones: 7 });
+    let referenceSnapshot = { midi: null, hz: null, confidence: 0, at: null };
+    let hostSampleRate = 0;
+    let nextReferenceSampleAt = 0;
+    let lastLineResultCount = 0;
+    let lineScorePopup = null;
     const mic = {
         state: 'idle',
         stream: null,
@@ -426,6 +449,82 @@ export function mountKaraoke(folium, container, ctx) {
             }
         } catch { /* ignore */ }
         return { power, spectrum, bands };
+    }
+
+    function getHostSampleRate() {
+        const micRate = Number(mic.audioCtx?.sampleRate);
+        if (finite(micRate) && micRate >= 8000) return micRate;
+        if (finite(hostSampleRate) && hostSampleRate >= 8000) return hostSampleRate;
+        hostSampleRate = 48000;
+        try {
+            const AudioCtor = win.AudioContext || win.webkitAudioContext;
+            if (AudioCtor) {
+                const probe = new AudioCtor();
+                const rate = Number(probe.sampleRate);
+                if (finite(rate) && rate >= 8000) hostSampleRate = rate;
+                try { void probe.close?.(); } catch { /* ignore */ }
+            }
+        } catch { /* the default 48 kHz fallback still keeps the guide usable */ }
+        return hostSampleRate;
+    }
+
+    function sampleReference(time, playing, audio) {
+        if (staticMode || disposed) return;
+        if (!playing || !finite(time)) {
+            referenceSnapshot = referenceTracker.snapshot(time);
+            return;
+        }
+        const now = win.performance?.now?.() ?? Date.now();
+        if (now < nextReferenceSampleAt) return;
+        nextReferenceSampleAt = now + 80;
+        const spectrum = audio?.spectrum;
+        if (!spectrum || spectrum.length < 16) {
+            referenceSnapshot = referenceTracker.snapshot(time);
+            return;
+        }
+        const estimate = estimatePitchFromSpectrum(spectrum, getHostSampleRate(), { minMidi: 48, maxMidi: 84 });
+        referenceSnapshot = referenceTracker.push(estimate, time);
+        const laneMidi = referenceSnapshot.midi ?? (estimate.confidence >= 0.2 ? estimate.midi : null);
+        if (laneMidi !== null && finite(laneMidi)) {
+            referenceLane.push({ t: time, midi: laneMidi, confidence: estimate.confidence });
+            while (referenceLane.length > 0 && time - referenceLane[0].t > 9.5) referenceLane.shift();
+            if (referenceLane.length > 240) referenceLane.splice(0, referenceLane.length - 240);
+        }
+    }
+
+    function showLineScore(result, now) {
+        if (!result || staticMode) return;
+        lineScorePopup = { result, at: now };
+        lineScoreValueEl.textContent = formatScore(result.score);
+        lineScoreGradeEl.textContent = result.grade ?? '--';
+        lineScoreEl.hidden = false;
+        lineScoreEl.style.opacity = '1';
+        lineScoreEl.style.transform = 'translateY(0) scale(1)';
+        lineScoreEl.dataset.grade = result.grade ?? '--';
+        lineScoreEl.dataset.lineNumber = String(result.lineNumber ?? (Number.isFinite(result.lineIndex) ? result.lineIndex + 1 : ''));
+    }
+
+    function hideLineScore() {
+        lineScorePopup = null;
+        lineScoreEl.hidden = true;
+        lineScoreEl.style.opacity = '0';
+    }
+
+    function positionLineScore(m, now) {
+        if (!lineScorePopup || lineScoreEl.hidden) return;
+        const age = Math.max(0, (now - lineScorePopup.at) / 1000);
+        if (age >= 3.4 || resultVisible) {
+            hideLineScore();
+            return;
+        }
+        const fade = age > 2.9 ? clamp((3.4 - age) / 0.5, 0, 1) : 1;
+        lineScoreEl.style.opacity = String(fade);
+        lineScoreEl.style.transform = `translateY(${Math.max(0, 1 - fade) * 5}px) scale(${0.96 + 0.04 * fade})`;
+        const popW = lineScoreEl.offsetWidth || 176;
+        const left = m.wide ? m.w - m.margin - popW - 4 : Math.max(8, (m.w - popW) / 2);
+        const top = Math.max(8, m.laneY - 48);
+        lineScoreEl.style.left = `${left}px`;
+        lineScoreEl.style.top = `${top}px`;
     }
 
     function showToast(message, type = 'info', durationMs = 3200) {
@@ -569,6 +668,8 @@ export function mountKaraoke(folium, container, ctx) {
         comboPulse = 0;
         linePulse = 0;
         lastActiveLine = -2;
+        lastLineResultCount = 0;
+        hideLineScore();
         bestScore = bestForSong(songKey);
         ariaKey = '';
     }
@@ -601,6 +702,10 @@ export function mountKaraoke(folium, container, ctx) {
         normalized = normalizeLyricLines(raw, duration);
         engine.configure({ songKey, lines: raw, duration });
         if (songChanged) {
+            referenceLane.length = 0;
+            referenceTracker.reset();
+            referenceSnapshot = referenceTracker.snapshot(time);
+            nextReferenceSampleAt = 0;
             resetAttemptUI();
             setPanel(false);
             if (mic.state === 'error') {
@@ -688,6 +793,7 @@ export function mountKaraoke(folium, container, ctx) {
             }
             mic.stream = stream;
             mic.audioCtx = audioCtx;
+            hostSampleRate = audioCtx.sampleRate;
             mic.source = source;
             mic.analyser = analyser;
             mic.monitorGain = monitorGain;
@@ -876,7 +982,7 @@ export function mountKaraoke(folium, container, ctx) {
         const hudH = wide ? 146 : 96;
         const hudX = w - margin - hudW;
         const hudY = staticMode ? 18 : wide ? 20 : 64;
-        const laneH = wide ? 58 : 42;
+        const laneH = wide ? 80 : 58;
         const laneY = h - reserveBottom - laneH;
         const baseFont = wide
             ? clamp(Math.min(w * 0.068, h * 0.11), 34, 78)
@@ -1528,8 +1634,15 @@ export function mountKaraoke(folium, container, ctx) {
         const x = margin;
         const y = laneY;
         const ww = w - margin * 2;
+        const active = mic.state === 'active' || staticMode;
+        const nowT = finite(time) ? time : lastTime;
+        const windowSec = 8;
+
         c.save();
-        c.fillStyle = 'rgba(6,12,28,.52)';
+        const laneFill = c.createLinearGradient(0, y, 0, y + laneH);
+        laneFill.addColorStop(0, 'rgba(8,13,31,.78)');
+        laneFill.addColorStop(1, 'rgba(4,9,23,.6)');
+        c.fillStyle = laneFill;
         pathRoundRect(c, x, y, ww, laneH, wide ? 14 : 11);
         c.fill();
         c.strokeStyle = 'rgba(255,255,255,.1)';
@@ -1537,39 +1650,51 @@ export function mountKaraoke(folium, container, ctx) {
         pathRoundRect(c, x + 0.5, y + 0.5, ww - 1, laneH - 1, wide ? 14 : 11);
         c.stroke();
 
-        const active = mic.state === 'active';
         const left = x + (wide ? 16 : 11);
-        const labelY = y + (wide ? 16 : 12);
-        c.textAlign = 'left';
-        c.textBaseline = 'middle';
-        c.fillStyle = active ? 'rgba(103,245,232,.88)' : 'rgba(255,255,255,.5)';
-        c.font = `600 ${wide ? 10.5 : 9.5}px ${FONT}`;
-        c.fillText(active ? 'MIC · 音高轨迹' : '音高轨迹 · 开麦后显示', left, labelY);
+        const headerY = y + (wide ? 15 : 12);
+        const drawLegend = (lx, label, color, alpha = 1) => {
+            c.save();
+            c.globalAlpha = alpha;
+            c.fillStyle = color;
+            c.beginPath();
+            c.arc(lx + 3.5, headerY, wide ? 3 : 2.5, 0, TAU);
+            c.fill();
+            c.textAlign = 'left';
+            c.textBaseline = 'middle';
+            c.font = `600 ${wide ? 10.5 : 9.5}px ${FONT}`;
+            c.fillStyle = 'rgba(239,244,255,.88)';
+            c.fillText(label, lx + 11, headerY + 0.5);
+            c.restore();
+        };
+        drawLegend(left, wide ? '原曲音高' : '原曲', '#ffd36e', 0.96);
+        drawLegend(left + (wide ? 78 : 46), wide ? '你的音高' : '你', '#67f5e8', active ? 0.96 : 0.42);
 
-        if (active) {
-            const bars = 6;
-            const level = clamp(snap.level ?? 0, 0, 1);
-            const lx = x + ww - (wide ? 126 : 92);
-            for (let i = 0; i < bars; i += 1) {
-                const activeBar = i / bars < 0.2 + level * 0.8;
-                c.fillStyle = activeBar ? 'rgba(103,245,232,.75)' : 'rgba(255,255,255,.12)';
-                pathRoundRect(c, lx + i * 6, labelY - 4, 3.5, 8, 1.2);
-                c.fill();
-            }
-            if (finite(snap.currentPitchHz) && finite(snap.currentCents)) {
-                c.textAlign = 'right';
-                c.fillStyle = 'rgba(255,232,178,.84)';
-                c.font = `600 ${wide ? 10.5 : 9}px ${NUM_FONT}`;
-                c.fillText(`${snap.currentPitchHz.toFixed(0)} Hz · ±${Math.round(snap.currentCents)}c`, x + ww - 14, labelY);
-            }
+        const referenceNow = referenceSnapshot.midi !== null && finite(referenceSnapshot.midi);
+        const readout = [];
+        if (referenceNow) readout.push({ text: `原曲 ${noteNameFromMidi(referenceSnapshot.midi)}`, color: 'rgba(255,224,151,.92)' });
+        if (active && finite(snap.currentPitchHz)) {
+            readout.push({
+                text: wide ? `${snap.currentPitchHz.toFixed(0)} Hz · ±${Math.round(snap.currentPitchHz ? (snap.currentCents ?? 0) : 0)}c` : `${Math.round(snap.currentPitchHz)}Hz`,
+                color: 'rgba(103,245,232,.94)',
+            });
+        }
+        let readoutX = x + ww - (wide ? 16 : 10);
+        c.font = `600 ${wide ? 10.5 : 9}px ${NUM_FONT}`;
+        c.textAlign = 'right';
+        c.textBaseline = 'middle';
+        for (let i = readout.length - 1; i >= 0; i -= 1) {
+            c.fillStyle = readout[i].color;
+            c.fillText(readout[i].text, readoutX, headerY + 0.5);
+            readoutX -= c.measureText(readout[i].text).width + 12;
         }
 
         const plotX = x + (wide ? 16 : 10);
         const plotW = ww - (wide ? 32 : 20);
-        const plotTop = y + (wide ? 27 : 20);
-        const plotBottom = y + laneH - (wide ? 10 : 7);
-        const plotH = Math.max(8, plotBottom - plotTop);
-        c.strokeStyle = 'rgba(255,255,255,.075)';
+        const plotTop = y + (wide ? 29 : 20);
+        const plotBottom = y + laneH - (wide ? 11 : 7);
+        const plotH = Math.max(10, plotBottom - plotTop);
+
+        c.strokeStyle = 'rgba(255,255,255,.07)';
         c.lineWidth = 1;
         for (let i = 0; i < 3; i += 1) {
             const gy = plotTop + plotH * (i + 0.5) / 3;
@@ -1578,93 +1703,195 @@ export function mountKaraoke(folium, container, ctx) {
             c.lineTo(plotX + plotW, gy);
             c.stroke();
         }
-        if (!active || pitchLane.length < 2) {
+
+        const visibleRef = referenceLane.filter((point) => finite(point.midi) && point.t >= nowT - windowSec - 0.25 && point.t <= nowT + 0.35);
+        const visibleMic = pitchLane.filter((point) => finite(point.midi) && point.t >= nowT - windowSec - 0.25 && point.t <= nowT + 0.35);
+        const smoothRef = visibleRef.map((point, index) => {
+            const values = [point.midi];
+            const previous = visibleRef[index - 1];
+            const next = visibleRef[index + 1];
+            if (previous && point.t - previous.t < 0.28) values.push(previous.midi);
+            if (next && next.t - point.t < 0.28) values.push(next.midi);
+            values.sort((a, b) => a - b);
+            return { ...point, midi: values[values.length >> 1] };
+        });
+        const inWindowRef = smoothRef.filter((point) => point.t >= nowT - windowSec);
+        const inWindowMic = visibleMic.filter((point) => point.t >= nowT - windowSec);
+
+        let minMidi = 48;
+        let maxMidi = 81;
+        if (inWindowRef.length || inWindowMic.length) {
+            let lo;
+            let hi;
+            if (inWindowRef.length) {
+                lo = Math.min(...inWindowRef.map((point) => point.midi));
+                hi = Math.max(...inWindowRef.map((point) => point.midi));
+                for (const point of inWindowMic) {
+                    lo = Math.min(lo, clamp(point.midi, lo - 5, hi + 5));
+                    hi = Math.max(hi, clamp(point.midi, lo - 5, hi + 5));
+                }
+            } else {
+                lo = Math.min(...inWindowMic.map((point) => point.midi));
+                hi = Math.max(...inWindowMic.map((point) => point.midi));
+            }
+            lo -= 2.5;
+            hi += 2.5;
+            if (hi - lo < 14) {
+                const mid = (lo + hi) / 2;
+                lo = mid - 7;
+                hi = mid + 7;
+            }
+            minMidi = clamp(lo, 34, 94);
+            maxMidi = clamp(hi, minMidi + 8, 102);
+        }
+        const xOf = (t) => plotX + clamp(1 - (nowT - t) / windowSec, 0, 1) * plotW;
+        const yOf = (midi) => plotBottom - clamp((midi - minMidi) / (maxMidi - minMidi), 0, 1) * plotH;
+
+        if (!visibleRef.length && !visibleMic.length) {
             c.textAlign = 'center';
-            c.fillStyle = 'rgba(231,238,255,.35)';
+            c.textBaseline = 'middle';
+            c.fillStyle = 'rgba(231,238,255,.4)';
             c.font = `500 ${wide ? 10.5 : 9.5}px ${FONT}`;
-            c.fillText(active ? '跟着歌词唱，音高曲线会在这里亮起' : '点击上方“开启麦克风”，实时评分会显示在这里', x + ww / 2, plotTop + plotH / 2 + 1);
+            c.fillText(
+                playing ? '保持播放，原曲音高会在这里实时出现' : '播放歌曲后，这里会显示原曲音高与你的音高',
+                x + ww / 2,
+                plotTop + plotH / 2 + 1,
+            );
             c.restore();
             return;
         }
 
-        const windowSec = 6;
-        const nowT = finite(time) ? time : lastTime;
-        const recent = pitchLane.filter((point) => point.t >= nowT - windowSec - 0.25);
-        let minMidi = 48;
-        let maxMidi = 81;
-        let any = false;
-        for (const point of recent) {
-            if (!finite(point.midi)) continue;
-            if (!any) { minMidi = point.midi - 3; maxMidi = point.midi + 3; any = true; }
-            else { minMidi = Math.min(minMidi, point.midi - 3); maxMidi = Math.max(maxMidi, point.midi + 3); }
+        c.save();
+        c.beginPath();
+        c.rect(plotX - 2, plotTop - 2, plotW + 4, plotH + 4);
+        c.clip();
+        c.lineCap = 'round';
+        c.lineJoin = 'round';
+
+        const drawTrace = (points, { color, glow, width, dotColor, dotGlow, minGap = 0.34 }) => {
+            if (points.length < 2) return;
+            let segment = [];
+            const flush = () => {
+                if (segment.length < 2) { segment = []; return; }
+                c.strokeStyle = color;
+                c.shadowColor = glow;
+                c.shadowBlur = 10;
+                c.lineWidth = width;
+                c.beginPath();
+                for (let i = 0; i < segment.length; i += 1) {
+                    const px = xOf(segment[i].t);
+                    const py = yOf(segment[i].midi);
+                    if (i === 0) c.moveTo(px, py);
+                    else c.lineTo(px, py);
+                }
+                c.stroke();
+                segment = [];
+            };
+            let previousT = null;
+            for (const point of points) {
+                if (previousT !== null && point.t - previousT > minGap) flush();
+                segment.push(point);
+                previousT = point.t;
+            }
+            flush();
+            if (dotColor) {
+                c.shadowColor = dotGlow;
+                c.shadowBlur = 8;
+                c.fillStyle = dotColor;
+                for (const point of points) {
+                    const px = xOf(point.t);
+                    const py = yOf(point.midi);
+                    c.beginPath();
+                    c.arc(px, py, wide ? 1.5 : 1.15, 0, TAU);
+                    c.fill();
+                }
+            }
+            c.shadowBlur = 0;
+        };
+
+        if (smoothRef.length >= 2) {
+            const gold = c.createLinearGradient(plotX, 0, plotX + plotW, 0);
+            gold.addColorStop(0, 'rgba(255,190,86,.3)');
+            gold.addColorStop(0.55, 'rgba(255,206,108,.88)');
+            gold.addColorStop(1, 'rgba(255,240,188,.98)');
+            drawTrace(smoothRef, { color: gold, glow: 'rgba(255,178,82,.45)', width: wide ? 7 : 5.2, dotColor: null, dotGlow: gold, minGap: 0.42 });
+            drawTrace(smoothRef, { color: 'rgba(255,246,214,.82)', glow: 'rgba(255,206,120,.32)', width: wide ? 1.8 : 1.4, dotColor: null, dotGlow: gold, minGap: 0.42 });
         }
-        if (!any) { minMidi = 48; maxMidi = 81; }
-        if (maxMidi - minMidi < 12) { const mid = (minMidi + maxMidi) / 2; minMidi = mid - 6; maxMidi = mid + 6; }
-        const xOf = (t) => plotX + clamp(1 - (nowT - t) / windowSec, 0, 1) * plotW;
-        const yOf = (midi) => plotBottom - clamp((midi - minMidi) / (maxMidi - minMidi), 0, 1) * plotH;
-        const fresh = recent.filter((point) => point.t >= nowT - windowSec);
-        // Faint gold ticks where lyric phrases enter the visible window.
-        for (const line of normalized) {
-            if (line.start < nowT - windowSec || line.start > nowT) continue;
-            const tx = xOf(line.start);
-            c.strokeStyle = 'rgba(255,211,126,.16)';
+        if (visibleMic.length >= 2) {
+            const cyan = c.createLinearGradient(plotX, 0, plotX + plotW, 0);
+            cyan.addColorStop(0, 'rgba(64,163,255,.25)');
+            cyan.addColorStop(0.55, 'rgba(103,245,232,.92)');
+            cyan.addColorStop(1, 'rgba(255,221,146,.98)');
+            drawTrace(visibleMic, { color: cyan, glow: 'rgba(103,245,232,.55)', width: wide ? 2.5 : 2, dotColor: 'rgba(142,250,238,.72)', dotGlow: '#67f5e8', minGap: 0.32 });
+        }
+
+        // Per-line score markers live on the same time axis as the pitch guide.
+        const lineResults = Array.isArray(snap.lineResults) ? snap.lineResults : [];
+        for (const result of lineResults) {
+            if (result.noVoice) continue;
+            if (!finite(result.end) || result.end < nowT - windowSec || result.end > nowT) continue;
+            const tx = xOf(result.end);
+            c.save();
+            c.strokeStyle = 'rgba(255,214,132,.2)';
+            c.lineWidth = 1;
+            c.setLineDash([3, 4]);
             c.beginPath();
             c.moveTo(tx, plotTop);
             c.lineTo(tx, plotBottom);
             c.stroke();
-        }
-        c.save();
-        c.beginPath();
-        c.rect(plotX - 2, plotTop - 3, plotW + 4, plotH + 6);
-        c.clip();
-        c.lineCap = 'round';
-        c.lineJoin = 'round';
-        c.lineWidth = wide ? 2.4 : 1.9;
-        let segment = [];
-        const flush = () => {
-            if (segment.length < 2) { segment = []; return; }
-            const grad = c.createLinearGradient(plotX, 0, plotX + plotW, 0);
-            grad.addColorStop(0, 'rgba(82,192,255,.2)');
-            grad.addColorStop(0.55, 'rgba(103,245,232,.85)');
-            grad.addColorStop(1, 'rgba(255,220,141,.95)');
-            c.strokeStyle = grad;
-            c.shadowColor = 'rgba(103,245,232,.45)';
-            c.shadowBlur = 8;
-            c.beginPath();
-            for (let i = 0; i < segment.length; i += 1) {
-                const px = xOf(segment[i].t);
-                const py = yOf(segment[i].midi);
-                if (i === 0) c.moveTo(px, py); else c.lineTo(px, py);
-            }
-            c.stroke();
-            segment = [];
-        };
-        let previousT = null;
-        for (const point of fresh) {
-            if (!finite(point.midi)) { flush(); previousT = null; continue; }
-            if (previousT !== null && point.t - previousT > 0.32) flush();
-            segment.push(point);
-            previousT = point.t;
-            const px = xOf(point.t);
-            const py = yOf(point.midi);
-            c.fillStyle = 'rgba(103,245,232,.65)';
-            c.beginPath();
-            c.arc(px, py, wide ? 1.8 : 1.4, 0, TAU);
+            c.setLineDash([]);
+            const label = `${Math.round(result.score)}`;
+            c.font = `700 ${wide ? 10 : 9}px ${NUM_FONT}`;
+            const pillW = Math.max(wide ? 25 : 21, c.measureText(label).width + (wide ? 11 : 8));
+            const pillH = wide ? 15 : 13;
+            const bx = clamp(tx - pillW / 2, plotX, plotX + plotW - pillW);
+            const by = plotTop - 0.5;
+            c.fillStyle = 'rgba(12,18,40,.92)';
+            pathRoundRect(c, bx, by, pillW, pillH, 5);
             c.fill();
+            c.strokeStyle = 'rgba(255,213,128,.34)';
+            c.lineWidth = 1;
+            c.stroke();
+            c.fillStyle = 'rgba(255,232,177,.95)';
+            c.textAlign = 'center';
+            c.textBaseline = 'middle';
+            c.fillText(label, bx + pillW / 2, by + pillH / 2 + 0.5);
+            c.restore();
         }
-        flush();
-        const lastVoiced = [...recent].reverse().find((point) => finite(point.midi));
-        if (lastVoiced && nowT - lastVoiced.t < 0.5) {
-            const px = xOf(lastVoiced.t);
-            const py = yOf(lastVoiced.midi);
-            c.fillStyle = '#ffe3a1';
+
+        const lastRef = [...smoothRef].reverse().find((point) => nowT - point.t <= 0.65);
+        if (lastRef) {
+            const px = xOf(lastRef.t);
+            const py = yOf(lastRef.midi);
             c.shadowColor = '#ffc45d';
-            c.shadowBlur = 16;
+            c.shadowBlur = 15;
+            c.fillStyle = '#ffe2a0';
             c.beginPath();
             c.arc(px, py, wide ? 4 : 3, 0, TAU);
             c.fill();
+            c.shadowBlur = 0;
+        }
+        const lastMic = [...visibleMic].reverse().find((point) => active && nowT - point.t <= 0.5);
+        if (lastMic) {
+            const px = xOf(lastMic.t);
+            const py = yOf(lastMic.midi);
+            c.shadowColor = '#67f5e8';
+            c.shadowBlur = 15;
+            c.fillStyle = '#c4fff6';
+            c.beginPath();
+            c.arc(px, py, wide ? 3.6 : 2.8, 0, TAU);
+            c.fill();
+            c.shadowBlur = 0;
         }
         c.restore();
+
+        if (!visibleRef.length && visibleMic.length && playing) {
+            c.textAlign = 'left';
+            c.textBaseline = 'middle';
+            c.font = `500 ${wide ? 9.5 : 8.5}px ${FONT}`;
+            c.fillStyle = 'rgba(255,224,151,.62)';
+            c.fillText('原曲音高分析中…', plotX, y + laneH - 5);
+        }
         c.restore();
     }
 
@@ -1681,6 +1908,7 @@ export function mountKaraoke(folium, container, ctx) {
         drawHud(c2d, m, snap, playing, audio);
         drawLyrics(c2d, time, m, snap);
         drawPitchLane(c2d, time, m, snap, playing);
+        positionLineScore(m, timestamp);
     }
 
     function updateAria(snap, playing, now) {
@@ -1743,7 +1971,15 @@ export function mountKaraoke(folium, container, ctx) {
         } catch {
             return engine.snapshot();
         }
-        const frame = { hz: result.hz, rms: result.rms, clarity: result.clarity };
+        const reference = referenceTracker.snapshot(time);
+        const frame = {
+            hz: result.hz,
+            rms: result.rms,
+            clarity: result.clarity,
+            ...(reference.midi !== null && reference.confidence >= 0.55
+                ? { referenceMidi: reference.midi, referenceConfidence: reference.confidence }
+                : {}),
+        };
         const snapshot = engine.pushAudio(frame, time);
         const voiced = result.hz !== null && result.clarity >= 0.48 && result.rms * prefs.sensitivity >= engine.gate;
         pitchLane.push({ t: time, midi: voiced ? result.midi : null, rms: result.rms });
@@ -1765,6 +2001,15 @@ export function mountKaraoke(folium, container, ctx) {
             lastTime = time;
             const playing = readPlaying();
             syncSongContext(time);
+            const audio = readAudio();
+            sampleReference(time, playing, audio);
+            if (referenceSnapshot.midi !== null) {
+                root.dataset.reference = 'active';
+                root.dataset.referenceNote = noteNameFromMidi(referenceSnapshot.midi);
+            } else {
+                root.dataset.reference = 'idle';
+                delete root.dataset.referenceNote;
+            }
             if (pendingRetry) {
                 const waited = (win.performance?.now?.() ?? Date.now()) - pendingRetry.since;
                 if (time <= 1.5 || waited > 1500) {
@@ -1774,7 +2019,7 @@ export function mountKaraoke(folium, container, ctx) {
                     resetAttemptUI();
                 } else {
                     const frozen = engine.snapshot();
-                    drawScene(now, time, frozen, playing, readAudio());
+                    drawScene(now, time, frozen, playing, audio);
                     return;
                 }
             }
@@ -1789,6 +2034,16 @@ export function mountKaraoke(folium, container, ctx) {
                     lastAttempt = snap.attempt;
                     resetAttemptUI();
                 }
+            }
+            const lineResults = Array.isArray(snap.lineResults) ? snap.lineResults : [];
+            if (lineResults.length < lastLineResultCount) {
+                lastLineResultCount = lineResults.length;
+                hideLineScore();
+            } else if (lineResults.length > lastLineResultCount) {
+                lastLineResultCount = lineResults.length;
+                const latestLine = lineResults[lineResults.length - 1];
+                if (latestLine && !latestLine.noVoice && !snap.finalized) showLineScore(latestLine, now);
+                else if (latestLine?.noVoice) hideLineScore();
             }
             if (snap.finalized) {
                 displayScore = snap.score;
@@ -1813,7 +2068,6 @@ export function mountKaraoke(folium, container, ctx) {
             }
             comboPulse = Math.max(0, comboPulse - dt * 3.2);
             updateBursts(dt);
-            const audio = readAudio();
             drawScene(now, time, snap, playing, audio);
             updateAria(snap, playing, now);
         } catch (error) {
@@ -1838,9 +2092,48 @@ export function mountKaraoke(folium, container, ctx) {
             breakdown: { pitch: 95, rhythm: 96, breath: 93 },
             combo: 12,
             activeLineIndex: findLineIndex(normalized, time),
+            lineResults: [{
+                lineIndex: Math.max(0, findLineIndex(normalized, time) - 1),
+                lineNumber: 1,
+                lineText: '上一句',
+                start: time - 3.2,
+                end: time - 0.8,
+                score: 93,
+                grade: 'SS',
+                breakdown: { pitch: 93, rhythm: 92, breath: 95 },
+                noVoice: false,
+            }],
         };
         if (displayScore === null) displayScore = 94.6;
-        drawScene(win.performance?.now?.() ?? Date.now(), time, snap, false, { power: 0.4, spectrum: null });
+        referenceLane.length = 0;
+        pitchLane.length = 0;
+        const sampleCount = 64;
+        for (let i = 0; i < sampleCount; i += 1) {
+            const sampleTime = time - (sampleCount - 1 - i) * 0.125;
+            const refMidi = clamp(62.2 + 3.6 * Math.sin(i * 0.24 + 0.5) + 1.7 * Math.sin(i * 0.1 + 1.9), 52, 79);
+            referenceLane.push({ t: sampleTime, midi: refMidi, confidence: 0.9 });
+            pitchLane.push({
+                t: sampleTime,
+                midi: refMidi + 0.34 * Math.sin(i * 0.7 + 0.2) + 0.18 * Math.sin(i * 1.9),
+                rms: 0.06,
+            });
+        }
+        const sampleLast = referenceLane[referenceLane.length - 1];
+        referenceSnapshot = {
+            midi: sampleLast.midi,
+            hz: midiToHz(sampleLast.midi),
+            confidence: 0.9,
+            at: time,
+        };
+        const now = win.performance?.now?.() ?? Date.now();
+        lineScorePopup = { result: snap.lineResults[0], at: now };
+        lineScoreValueEl.textContent = '93';
+        lineScoreGradeEl.textContent = 'SS';
+        lineScoreEl.hidden = false;
+        lineScoreEl.style.opacity = '1';
+        lineScoreEl.style.transform = 'translateY(0) scale(1)';
+        lineScoreEl.dataset.lineNumber = '1';
+        drawScene(now, time, snap, false, { power: 0.4, spectrum: null });
         void raw;
     }
 
